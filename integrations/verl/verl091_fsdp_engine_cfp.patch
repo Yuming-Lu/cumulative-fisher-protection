@@ -1,0 +1,39 @@
+--- a/verl/workers/engine/fsdp/transformer_impl.py
++++ b/verl/workers/engine/fsdp/transformer_impl.py
+@@ -103,6 +103,17 @@
+     return logits / temperature.clamp(min=1e-8).to(logits.dtype)
+ 
+ 
++def _cfp_hook_module():
++    """Online CFP (github: cumulative-fisher-protection, cfp/integrations/verl_hook.py); None unless CFP_FISHER is set."""
++    import os
++
++    if not os.environ.get("CFP_FISHER"):
++        return None
++    from cfp.integrations import verl_hook
++
++    return verl_hook
++
++
+ class FSDPEngine(BaseEngine):
+     """
+     Concrete Engine implementation using PyTorch FullyShardedDataParallel (FSDP).
+@@ -793,6 +804,9 @@
+             grad_norm (float): Norm of gradients before clipping.
+         """
+         assert self.optimizer_config.clip_grad is not None
++        _cfp = _cfp_hook_module()
++        if _cfp is not None:
++            _cfp.before_step(self.module)
+ 
+         # getattr fallback: some subclasses (e.g. VeOmniEngine) bypass FSDPEngine.__init__.
+         scaler = getattr(self, "scaler", None)
+@@ -825,6 +839,8 @@
+                 self.optimizer.zero_grad()
+             else:
+                 self.optimizer.step()
++                if _cfp is not None:
++                    _cfp.after_step()
+ 
+         if self._qat_enabled:
+             from verl.utils.qat.core import invalidate_all_scales
