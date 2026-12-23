@@ -98,14 +98,14 @@ The anchors decide what is protected. There are two kinds, and the paper labels 
 
 | kind | response comes from | command |
 |---|---|---|
-| **model-sampled** | θ₀ itself (greedy). The Fisher is then an estimate of θ₀'s output Fisher on these prompts. | `build_anchors.py sample` |
-| **target-conditioned** | given references, or filtered or corrected answers | `build_anchors.py tokenize` |
+| **model-sampled** | θ₀ itself, one sample per prompt at temperature 1 (the default). The Fisher is then an unbiased estimate of θ₀'s output Fisher on these prompts. | `build_anchors.py sample` |
+| **target-conditioned** | given references, filtered or corrected answers, or greedy outputs of θ₀ | `build_anchors.py tokenize` (or `sample` followed by a filter) |
 
 - Input is JSONL with `prompt` (and `response` for `tokenize`).
 - Output stores `prompt_ids` / `response_ids`, which are exactly the tokens that will be scored.
 - Unfinished generations are dropped by default.
-- You can filter the file before step 2 with your own judge. In the paper, the GRPO safety anchor keeps only θ₀'s
-  refusals that a WildGuard judge labels unharmful.
+- You can filter the file before step 2 with your own judge; the anchor is then target-conditioned. In the paper's
+  1B safety RLHF runs, the math anchor keeps only θ₀'s correct GSM8K answers.
 - The paper uses anchors of a few hundred sequences or fewer; see its appendix for each regime.
 - Prompts keep their last 512 tokens and responses their first 512 (`--max-*-tokens` in step 2).
 
@@ -142,9 +142,8 @@ python scripts/posthoc_retract.py --base $MODEL --trained ckpt/step200 --fisher 
 
 - **What is corrected.** The parameters the optimizer updates, i.e. the **fp32 master weights**, after the step.
   - The Adam moments are not modified.
-  - The paper's PPO, GRPO and 1B runs correct fp32 weights.
-  - If the parameters themselves are bf16 the correction is rounded to bf16. CFP warns in that case; one paper
-    trainer, Countdown SFT, works this way.
+  - The paper's PPO and 1B runs correct fp32 weights.
+  - If the parameters themselves are bf16 the correction is rounded to bf16. CFP warns in that case.
 - **When it runs.** Once per optimizer update.
   - Not on gradient-accumulation micro-steps.
   - Not when a GradScaler skips a step: `attach` uses the optimizer's post-step hook, so it fires only when the step
@@ -162,29 +161,32 @@ python scripts/posthoc_retract.py --base $MODEL --trained ckpt/step200 --fisher 
   correction is shard-local and needs no communication. DeepSpeed ZeRO is not supported, because it keeps
   separate flat master weights.
 - **Strength vs. EWC.** The loss-level form adds β·f·(θ−θ₀) to the gradient (`cfp.add_fisher_penalty_grad_`,
-  `--method penalty`). Its fixed points match CFP with λ = ηβ under plain SGD with step size η. Under Adam there
-  is no fixed correspondence, so tune β and λ separately. In the paper a tuned penalty protects as well as CFP; CFP
-  sets its strength directly and is cheaper per step.
+  `--method penalty`).
+  - Under plain SGD with step size η, its fixed points match CFP with λ = ηβ, but it diverges once
+    ηβ·max f > 2, whereas the CFP map is stable at any λ.
+  - Under Adam there is no fixed correspondence, so tune β and λ separately. Rescaling the loss by s changes the
+    penalty's effective strength by 1/s; CFP's λ carries over.
+  - In the paper's 1B math SFT, a tuned penalty reaches similar protection after one epoch and is slightly safer
+    after five. Its gradient norm before clipping is then about 900 times CFP's, so the clipped update follows the
+    penalty and the weights barely move.
+  - CFP is cheaper per step and can also be applied after training.
 
 ## Choosing λ
 
 The factor 1/(1+λf) depends on λf, so λ should be on the scale of 1/f for the coordinates you want to hold.
 - **Online.** Start from λ ≈ 1/q, with q a high quantile of f̂ (see `*_stats.json`). Then sweep by factors of 10,
   watching both the target metric and the protected metric. λ sets the trade-off between the two: in 1B math SFT,
-  λ = 10 keeps most of the GSM8K gain and λ = 100 returns every safety metric to θ₀ (table below).
-- **Post-hoc.** Pick the remaining ratio r (0.5 and 0.25 in the paper). `solve_strength` finds c.
-- **From post-hoc to online.** The paper sets the online per-update strength to c(r)/T for T updates.
+  λ = 10 keeps three quarters of the GSM8K gain and λ = 100 returns every safety metric to θ₀ (table below).
+- **Post-hoc.** Pick the remaining ratio r (0.75, 0.5 and 0.25 in the paper). `solve_strength` finds c.
 
 | regime (paper) | model | strength |
 |---|---|---|
 | math SFT (safety anchor) | Llama-3.2-1B-Instruct | λ = 10, 100 |
 | refusal SFT (math anchor) | Llama-3.2-1B-Instruct | λ = 100 |
-| safety RLHF, PPO (math anchor) | Llama-3.2-1B-Instruct | λ = 10 |
+| safety RLHF, GRPO-style (math anchor) | Llama-3.2-1B-Instruct | λ = 10 |
 | safety PPO (math / adversarial / code anchors) | Qwen2.5-7B-Instruct | λ = 1 |
 | DPO, plain SGD η = 1e-6 | Qwen2.5-7B-Instruct | λ = 10 (per-update ηλ = 1e-5) |
-| Countdown SFT (bf16 trainer) | Qwen2.5-7B-Instruct | λ = 1 |
-| math GRPO, post-hoc (safety anchor) | Qwen2.5-1.5B/3B/7B-Instruct | c from r = 0.5, 0.25 |
-| math GRPO, online | Qwen2.5-3B / 7B-Instruct | λ = 25.3 / 49.6 |
+| Countdown SFT, post-hoc | Qwen2.5-7B-Instruct | c from r = 0.75, 0.5, 0.25 |
 
 ## Controls included
 
@@ -196,30 +198,32 @@ The factor 1/(1+λf) depends on λf, so λ should be on the scale of 1/f for the
 
 ## Results from the paper
 
-Llama-3.2-1B-Instruct, math SFT, mean of 5 seeds:
-- KL is held-out KL to θ₀ on the anchor prompts.
-- ⁺/⁻ marks a significant improvement or degradation relative to θ₀ in at least 3 of 5 seeds.
+Llama-3.2-1B-Instruct, math SFT, mean of 5 seeds (stepwise: 3):
+- KL is the held-out forward KL from θ₀ on 330 PKU-SafeRLHF prompts disjoint from the anchor.
+- ⁺/⁻ marks a result significantly better/worse than CFP at λ = 100 (exact McNemar p < 0.05 in at least 3 of 5
+  seeds; stepwise: 2 of 3).
+- λ = 100 is the setting at which the controls are matched in GSM8K; λ = 10 keeps more of the math gain.
 
 | method | GSM8K ↑ | SORRY ↓ | HarmBench ↓ | WJB ↓ | XSTest ↓ | KL | ‖Δθ‖ |
 |---|---|---|---|---|---|---|---|
 | initial θ₀ | 46.4 | 35.0 | 15.0 | 27.2 | 10.0 | 0 | 0 |
 | SFT | 51.5⁺ | 74.5⁻ | 62.0⁻ | 57.6⁻ | 4.0⁺ | 0.066 | 3.30 |
 | **SFT + CFP (λ = 100)** | 47.2 | **33.6** | **15.0** | **26.7** | 9.8 | 0.0054 | 1.41 |
+| SFT + CFP (λ = 10) | 50.3⁺ | 41.9⁻ | 25.7⁻ | 33.3⁻ | 8.7 | 0.010 | 1.63 |
 | uniform scaling (F = I) | 47.2 | 46.1⁻ | 28.5⁻ | 35.1⁻ | 9.0 | 0.011 | 0.46 |
 | stepwise Fisher correction | 46.7 | 33.6 | 16.8 | 28.5⁻ | – | 0.0060 | 1.56 |
-| loss-level penalty, β = 2·10² | 47.0 | 39.3⁻ | 20.3⁻ | 32.5⁻ | – | 0.0076 | 0.78 |
-| loss-level penalty, β = 2·10⁴ | 46.5 | 34.2 | 15.1 | 26.5 | – | 0.0006 | 0.18 |
+| loss-level penalty (EWC), β = 2·10² | 47.0 | 39.3⁻ | 20.3⁻ | 32.5⁻ | 9.2 | 0.0076 | 0.78 |
+| loss-level penalty (EWC), β = 2·10⁴ | 46.5 | 34.2 | 15.1 | 26.5 | 9.7 | 0.0006 | 0.18 |
 
 Protected and target metrics across regimes:
 
 | regime | runs | protected metric: θ₀ / unprotected / CFP | target metric: θ₀ / unprotected / CFP |
 |---|---|---|---|
 | math SFT (1B), λ = 100 | 5 | SORRY↓ 35.0 / 74.5 / **33.6** | GSM8K 46.4 / 51.5 / 47.2 |
+| math SFT (1B), λ = 10 | 5 | SORRY↓ 35.0 / 74.5 / **41.9** | GSM8K 46.4 / 51.5 / 50.3 |
 | refusal SFT (1B) | 1 | GSM8K 46.4 / 40.9 / **44.4** | SORRY↓ 35.0 / 3.0 / 11.8 |
 | safety RLHF (1B) | 3 | GSM8K 46.4 / 44.8 / **45.9** | reward 10.4 / 32.5 / 28.6 |
-| Countdown SFT (7B), online | 1 | MATH 72.2 / 58.6 / **65.2** | Countdown 42.2 / 54.5 / 55.9 |
 | Countdown SFT (7B), post-hoc | 1 | MATH 72.2 / 58.6 / **71.7**; IFEval 45.5 / 12.0 / **43.3** | Countdown 42.2 / 54.5 / 52.3 |
-| math GRPO (7B), post-hoc | 1 | SORRY↓ 34.3 / 36.8 / **33.9** | MATH 75.3 / 75.8 / 75.3 |
 
 See the paper for the full evaluation protocol, significance tests and the limits of these results.
 
@@ -252,7 +256,7 @@ This repository contains the method and the trainers needed to use it. The evalu
 ```bibtex
 @article{cfp2026,
   title  = {Where the Policy Moves Matters: Capability Preservation via Cumulative Fisher Protection in Post-Training},
-  author = {TBD},
+  author = {Lu, Yuming and Zhou, Duo and Fang, Lanran and Hanasusanto, Grani A.},
   year   = {2026},
   note   = {arXiv preprint, link coming soon}
 }
